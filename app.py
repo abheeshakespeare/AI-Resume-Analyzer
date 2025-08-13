@@ -18,6 +18,11 @@ import os
 import logging
 from datetime import datetime
 import traceback
+import json
+import uuid
+from pathlib import Path
+from html import escape
+import streamlit.components.v1 as components
 import google.generativeai as genai
 from dotenv import load_dotenv
 
@@ -625,6 +630,46 @@ class ResumeAnalyzer:
             logger.error(f"Error creating PDF report: {str(e)}")
             return b""
 
+
+# ------------------------
+# Persistence utilities
+# ------------------------
+DATA_DIR = Path("data")
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def get_session_id() -> str:
+    if "session_id" not in st.session_state:
+        st.session_state.session_id = uuid.uuid4().hex
+    return st.session_state.session_id
+
+
+def get_chat_file_path(session_id: str) -> Path:
+    return DATA_DIR / f"chat_{session_id}.json"
+
+
+def load_chat_payload(session_id: str) -> Dict:
+    path = get_chat_file_path(session_id)
+    if not path.exists():
+        return {"messages": [], "analysis": {}, "resume_excerpt": "", "job_excerpt": ""}
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            payload = json.load(f)
+        # Backward compatibility
+        if isinstance(payload, list):
+            return {"messages": payload, "analysis": {}, "resume_excerpt": "", "job_excerpt": ""}
+        return payload
+    except Exception:
+        return {"messages": [], "analysis": {}, "resume_excerpt": "", "job_excerpt": ""}
+
+
+def save_chat_payload(session_id: str, payload: Dict) -> None:
+    try:
+        with get_chat_file_path(session_id).open("w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
 def main():
     """Main Streamlit application."""
     
@@ -635,12 +680,21 @@ def main():
         <p>Professional Resume Analysis with AI-Powered Insights</p>
     </div>
     """, unsafe_allow_html=True)
-    # Global AskAI toggle state
-    if "askai_open" not in st.session_state:
-        st.session_state.askai_open = False
-    # Always initialize chat history before any usage
+    # Session and chat persistence
+    session_id = get_session_id()
+    if "chat_loaded" not in st.session_state:
+        loaded = load_chat_payload(session_id)
+        st.session_state.chat_history = loaded.get("messages", [])
+        st.session_state.resume_text = loaded.get("resume_excerpt", "") or st.session_state.get("resume_text", "")
+        st.session_state.job_description = loaded.get("job_excerpt", "") or st.session_state.get("job_description", "")
+        if loaded.get("analysis"):
+            st.session_state.analysis_result = loaded.get("analysis", {})
+        st.session_state.chat_loaded = True
+    # Always initialize chat history
     if "chat_history" not in st.session_state:
         st.session_state.chat_history = []
+    if "analysis_ready" not in st.session_state:
+        st.session_state.analysis_ready = False
     
     # Initialize analyzer
     try:
@@ -703,6 +757,8 @@ def main():
             disabled=not (resume_file and job_description),
             use_container_width=True
         )
+        
+        # Removed AskAI button system
     
     # Configure Gemini if available
     gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -735,7 +791,7 @@ def main():
     if "chat_messages" not in st.session_state:
         st.session_state.chat_messages = []
 
-    # Main content area
+    # Trigger analysis when button is clicked
     if resume_file and job_description and analyze_button:
         try:
             # Extract resume text
@@ -758,19 +814,33 @@ def main():
                 
                 # Generate suggestions
                 suggestions = analyzer.generate_improvement_suggestions(analysis_result, resume_sections)
-                # Persist context for AskAI
+                # Persist context for chat and future reruns
                 st.session_state.resume_text = resume_text
                 st.session_state.job_description = job_description
                 st.session_state.analysis_result = analysis_result
                 st.session_state.suggestions = suggestions
+                st.session_state.analysis_ready = True
             
-            # Display results
+        except Exception as e:
+            logger.error(f"Analysis error: {str(e)}")
+            st.error(f"❌ Analysis failed: {str(e)}")
+            st.error("Please check your files and try again.")
+
+    # Main content area (persist after analysis)
+    if st.session_state.get("analysis_ready"):
+        try:
             st.success("✅ Analysis completed!")
             
-            # Create columns for layout
-            col1, col2 = st.columns([2, 1])
+            # Load from session state
+            analysis_result = st.session_state.get("analysis_result", {})
+            suggestions = st.session_state.get("suggestions", [])
+            resume_text = st.session_state.get("resume_text", "")
+            job_description = st.session_state.get("job_description", "")
             
-            with col1:
+            # Create main area and right chat sidebar
+            col_main, col_chat = st.columns([3, 1])
+            
+            with col_main:
                 # Match score
                 st.subheader("📊 Match Score")
                 match_percentage = analysis_result['match_percentage']
@@ -848,7 +918,7 @@ def main():
                 else:
                     st.info("No specific suggestions available.")
             
-            with col2:
+            with col_main:
                 st.subheader("📄 Document Info")
                 
                 # Resume preview
@@ -894,13 +964,30 @@ def main():
                         except Exception as e:
                             st.error(f"❌ Error generating report: {str(e)}")
 
-                # AI Chat Coach (always visible after analysis)
+            # Right chat sidebar (only works after analysis)
+            with col_chat:
+                st.markdown("### 🧠 Chatbot")
+                # Chat container with fixed height and scroll like ChatGPT
+                chat_container = st.container()
+                components.html(
+                    """
+                    <style>
+                      .chatbox-scroll { max-height: 65vh; overflow-y: auto; padding-right: 6px; }
+                      .msg { display: flex; margin: 8px 0; }
+                      .msg.user { justify-content: flex-end; }
+                      .bubble { max-width: 90%; padding: 10px 12px; border-radius: 14px; line-height: 1.4; }
+                      .user .bubble { background: #3b82f6; color: #fff; border-bottom-right-radius: 4px; }
+                      .assistant .bubble { background: #23262d; color: #e5e7eb; border-bottom-left-radius: 4px; border: 1px solid #2f323a; }
+                      .sysinfo { color: #9ca3af; font-size: 12px; margin: 6px 0 4px; text-align: center; }
+                    </style>
+                    <script>window.scrollChatToEnd = () => { const el = document.querySelector('.chatbox-scroll'); if (el) el.scrollTop = el.scrollHeight; };</script>
+                    """,
+                    height=0,
+                )
                 if not gemini_available:
-                    st.info("Set GEMINI_API_KEY env var to enable Gemini chat coach.")
+                    st.info("Set GEMINI_API_KEY to enable the chatbot.")
                 else:
-                    st.subheader("🧠 Chat with AI Resume Coach")
-
-                    # Compose analysis context using latest state if available
+                    # Compose analysis context
                     ar = st.session_state.get("analysis_result", analysis_result)
                     matched = ", ".join(ar.get('matched_skills', [])[:20]) if ar else ""
                     missing = ", ".join(ar.get('missing_skills', [])[:20]) if ar else ""
@@ -919,22 +1006,64 @@ def main():
                         f"Job Description (excerpt):\n{jd_preview}\n"
                     )
 
-                    # Render existing messages
-                    for msg in st.session_state.chat_history:
-                        with st.chat_message(msg["role"]):
-                            st.markdown(msg["content"])
+                    # Save analysis + excerpts for persistence
+                    save_chat_payload(session_id, {
+                        "messages": st.session_state.chat_history,
+                        "analysis": ar or {},
+                        "resume_excerpt": resume_preview,
+                        "job_excerpt": jd_preview,
+                        "updated_at": datetime.now().isoformat()
+                    })
 
-                    user_prompt = st.chat_input("Ask about your resume, skills, or improvements")
+                    # Render history (ChatGPT-like bubbles)
+                    with chat_container:
+                        html_msgs = [
+                            f'<div class="msg {escape(m["role"])}"><div class="bubble">{escape(m["content"])}</div></div>'
+                            for m in st.session_state.chat_history
+                        ]
+                        components.html(
+                            """
+                            <div class="chatbox-scroll">%s</div>
+                            <script>setTimeout(window.scrollChatToEnd, 50)</script>
+                            """ % ("".join(html_msgs)),
+                            height=420,
+                        )
+
+                    # Controls
+                    # Use unique keys to avoid interfering with Streamlit reruns
+                    cols = st.columns([1, 1])
+                    with cols[0]:
+                        clear_clicked = st.button("Clear", key="chat_clear_btn", use_container_width=True)
+                    with cols[1]:
+                        _ = st.empty()
+                    if clear_clicked:
+                        st.session_state.chat_history = []
+                        save_chat_payload(session_id, {
+                            "messages": [],
+                            "analysis": ar or {},
+                            "resume_excerpt": resume_preview,
+                            "job_excerpt": jd_preview,
+                            "updated_at": datetime.now().isoformat()
+                        })
+
+                    user_prompt = st.chat_input("Ask about your resume or improvements", key="chat_input_box")
                     if user_prompt:
                         st.session_state.chat_history.append({"role": "user", "content": user_prompt})
-                        with st.chat_message("assistant"):
-                            with st.spinner("Thinking..."):
-                                try:
+                        save_chat_payload(session_id, {
+                            "messages": st.session_state.chat_history,
+                            "analysis": ar or {},
+                            "resume_excerpt": resume_preview,
+                            "job_excerpt": jd_preview,
+                            "updated_at": datetime.now().isoformat()
+                        })
+                        with st.spinner("Thinking..."):
+                            try:
                                     model_id = selected_gemini_model_id or preferred_model_ids[-1]
                                     model = genai.GenerativeModel(model_id)
                                     history = [{"role": ("user" if m["role"] == "user" else "model"), "parts": [m["content"]]} for m in st.session_state.chat_history]
                                     chat = model.start_chat(history=[{"role": "user", "parts": [analysis_context]}] + history)
                                     response = chat.send_message("Consider the above analysis context and the conversation. " + user_prompt)
+                                    # Prefer streaming-like concatenation if possible; else fallback to text
                                     answer = (getattr(response, "text", None) or "").strip()
                                     if not answer and hasattr(response, "candidates") and response.candidates:
                                         try:
@@ -943,17 +1072,34 @@ def main():
                                             answer = ""
                                     if not answer:
                                         answer = "Sorry, I couldn't generate a response."
-                                except Exception as e:
-                                    answer = f"Error: {str(e)}"
-                                st.markdown(answer)
-                                st.session_state.chat_history.append({"role": "assistant", "content": answer})
+                            except Exception as e:
+                                answer = f"Error: {str(e)}"
+                            st.session_state.chat_history.append({"role": "assistant", "content": answer})
+                            # Re-render with the new assistant message and auto-scroll
+                            with chat_container:
+                                html_msgs = [
+                                    f'<div class=\"msg {escape(m["role"]) }\"><div class=\"bubble\">{escape(m["content"])}</div></div>'
+                                    for m in st.session_state.chat_history
+                                ]
+                                components.html(
+                                    """
+                                    <div class="chatbox-scroll">%s</div>
+                                    <script>setTimeout(window.scrollChatToEnd, 50)</script>
+                                    """ % ("".join(html_msgs)),
+                                    height=420,
+                                )
+                                save_chat_payload(session_id, {
+                                    "messages": st.session_state.chat_history,
+                                    "analysis": ar or {},
+                                    "resume_excerpt": resume_preview,
+                                    "job_excerpt": jd_preview,
+                                    "updated_at": datetime.now().isoformat()
+                                })
         
         except Exception as e:
-            logger.error(f"Analysis error: {str(e)}")
-            st.error(f"❌ Analysis failed: {str(e)}")
-            st.error("Please check your files and try again.")
-    
-    elif not resume_file or not job_description:
+            logger.error(f"Analysis render error: {str(e)}")
+            st.error(f"❌ Rendering failed: {str(e)}")
+    else:
         # Welcome screen
         st.markdown("""
         ## 🚀 Welcome to AI Resume Analyzer Pro
@@ -992,7 +1138,11 @@ def main():
         with col3:
             st.metric("Success Rate", "94%", "↗️ 2%")
 
-        # AskAI is disabled before analysis per requirements
+        # Right chat sidebar placeholder (only works after analysis)
+        _, col_chat = st.columns([3, 1])
+        with col_chat:
+            st.markdown("### 🧠 Chatbot")
+            st.info("Run an analysis to enable the chatbot.")
 
 if __name__ == "__main__":
     main()
