@@ -59,40 +59,20 @@ streamlit run app.py
 `
 Open http://localhost:8501 in your browser.
 
-##  Optional configuration (Gemini chat coach)
-Provide an API key via environment variable or a .env file in the project root.
 
-Windows (PowerShell):
-`powershell
-="your_api_key_here"
-`
-
-macOS/Linux:
-`ash
-export GEMINI_API_KEY="your_api_key_here"
-`
-
+### 5.) Setup .env File
 .env file:
-`nv
 GEMINI_API_KEY=your_api_key_here
 `
 
 ##  Using the analyzer
-1. Upload a PDF resume (1–3 pages recommended)
+1. Upload a PDF resume (1–2 pages recommended)
 2. Provide a job description (paste text or upload PDF)
 3. Click Analyze Resume
 4. Review match score, matched/missing/weak skills, and suggestions
 5. Download the PDF report
 
-##  Project structure
-`
-app.py                      # Main Streamlit application
-requirements.txt            # Python dependencies
-scripts/
-  install_dependencies.py   # Convenience installer
-  ai_resume_analyzer.py     # Legacy/example analyzer script
-README.md
-`
+
 
 ##  Troubleshooting
 - spaCy model missing or load errors
@@ -108,5 +88,4 @@ README.md
 - Models download each run
   - First run downloads models; subsequent runs are cached
 
-##  License
-MIT License
+
